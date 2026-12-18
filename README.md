@@ -1,6 +1,6 @@
 # Painting Analytics API
 
-Node.js (Express) + PostgreSQL API that tracks per-visitor, per-painting action totals by IP address, optional `localStorage` email, and optional `localStorage` unique visitor ID.
+Node.js (Express) + PostgreSQL API that tracks per-visitor, per-painting action totals by IP address, optional `localStorage` email, and optional `localStorage` unique visitor ID—with ML-ready event history, purchase outcomes, and painting metadata.
 
 ## Local / Docker Quick Start
 
@@ -9,6 +9,14 @@ Node.js (Express) + PostgreSQL API that tracks per-visitor, per-painting action 
    ```bash
    docker compose up -d --build
    ```
+
+## Key Endpoints
+
+- `POST /api/track` — Increments `painting_actions` totals and logs timestamped rows in `action_events`.
+- `POST /api/purchases` — Records explicit purchase outcomes (`original`, `print`, `commission`, `other`) with deduplication by `externalOrderId`.
+- `POST /api/paintings` — Upserts painting metadata (`medium`, `subjectTheme`, `orientation`, `priceTier`, `isLimitedEdition`).
+- `GET /api/users/summary?userId=|email=|visitorId=|ip=` — Returns a user's profile, per-painting action totals, and purchase history.
+- `GET /api/ml/dataset` — Exports a flat feature table (one row per `user_id` + `painting_id`) with engagement totals, recency/velocity metrics, metadata, and `purchased` target labels for ML training.
 
 ## Auto-Deploy to DigitalOcean via GitHub Actions
 

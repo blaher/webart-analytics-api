@@ -29,3 +29,32 @@ export async function trackPaintingEvent(apiBaseUrl, paintingId, actions) {
     keepalive: true,
   });
 }
+
+export async function trackPurchase(apiBaseUrl, {
+  paintingId,
+  productType = 'print',
+  orderValue = 0,
+  currency = 'USD',
+  externalOrderId = null,
+  purchasedAt = null,
+  email = null,
+}) {
+  const visitorId = getOrCreateVisitorId();
+  const storedEmail = email || window.localStorage.getItem(VISITOR_EMAIL_KEY);
+
+  await fetch(`${apiBaseUrl.replace(/\/$/, '')}/api/purchases`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      paintingId,
+      productType,
+      orderValue,
+      currency,
+      externalOrderId,
+      purchasedAt,
+      visitorId,
+      email: storedEmail || null,
+    }),
+    keepalive: true,
+  });
+}
