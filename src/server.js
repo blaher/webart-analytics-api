@@ -64,6 +64,19 @@ const paintingMetadataSchema = z.object({
   isLimitedEdition: z.boolean().optional().default(false),
 });
 
+const scoreBatchSchema = z.object({
+  modelVersion: z.string().trim().min(1).max(120),
+  scores: z
+    .array(
+      z.object({
+        userId: z.string().uuid(),
+        paintingId: z.string().trim().min(1).max(200),
+        propensityScore: z.number().finite().min(0).max(1),
+      })
+    )
+    .max(5000),
+});
+
 async function mergeUserInto(client, targetUserId, sourceUserId) {
   if (targetUserId === sourceUserId) return;
 
@@ -90,6 +103,22 @@ async function mergeUserInto(client, targetUserId, sourceUserId) {
     `UPDATE purchases SET user_id = $1 WHERE user_id = $2`,
     [targetUserId, sourceUserId]
   );
+
+  await client.query(
+    `
+    INSERT INTO purchase_propensity_scores (user_id, painting_id, propensity_score, model_version, scored_at)
+    SELECT $1, painting_id, propensity_score, model_version, scored_at
+    FROM purchase_propensity_scores
+    WHERE user_id = $2
+    ON CONFLICT (user_id, painting_id)
+    DO UPDATE SET
+      propensity_score = GREATEST(purchase_propensity_scores.propensity_score, EXCLUDED.propensity_score),
+      model_version = EXCLUDED.model_version,
+      scored_at = GREATEST(purchase_propensity_scores.scored_at, EXCLUDED.scored_at)
+    `,
+    [targetUserId, sourceUserId]
+  );
+  await client.query(`DELETE FROM purchase_propensity_scores WHERE user_id = $1`, [sourceUserId]);
 
   await client.query('DELETE FROM users WHERE id = $1', [sourceUserId]);
 }
@@ -235,7 +264,6 @@ app.post('/api/track', async (req, res) => {
       );
       updatedActions[rows[0].action_name] = rows[0].total_value;
 
-      // Record timestamped event for ML recency & velocity features
       await client.query(
         `
         INSERT INTO action_events (user_id, painting_id, action_name, value)
@@ -262,7 +290,6 @@ app.post('/api/track', async (req, res) => {
   }
 });
 
-// Record an explicit purchase / order outcome for ML training labels
 app.post('/api/purchases', async (req, res) => {
   const parsed = purchasePayloadSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -317,7 +344,6 @@ app.post('/api/purchases', async (req, res) => {
       ]
     );
 
-    // Also increment a purchase_<productType> counter in painting_actions if newly inserted
     if (rows.length > 0) {
       const actionName = `purchase_${productType}`;
       await client.query(
@@ -357,7 +383,6 @@ app.post('/api/purchases', async (req, res) => {
   }
 });
 
-// Upsert painting metadata for content-based AI recommendations
 app.post('/api/paintings', async (req, res) => {
   const parsed = paintingMetadataSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -413,7 +438,6 @@ app.post('/api/paintings', async (req, res) => {
   }
 });
 
-// Export flat feature table (one row per user + painting) for Python/XGBoost/LightGBM training
 app.get('/api/ml/dataset', async (_req, res) => {
   try {
     const { rows } = await pool.query(
@@ -505,6 +529,79 @@ app.get('/api/ml/dataset', async (_req, res) => {
   }
 });
 
+app.post('/api/ml/scores', async (req, res) => {
+  const parsed = scoreBatchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: 'Invalid payload',
+      details: parsed.error.flatten(),
+    });
+  }
+
+  const { modelVersion, scores } = parsed.data;
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+    for (const item of scores) {
+      await client.query(
+        `
+        INSERT INTO purchase_propensity_scores (user_id, painting_id, propensity_score, model_version, scored_at)
+        VALUES ($1::uuid, $2, $3, $4, NOW())
+        ON CONFLICT (user_id, painting_id)
+        DO UPDATE SET
+          propensity_score = EXCLUDED.propensity_score,
+          model_version = EXCLUDED.model_version,
+          scored_at = NOW()
+        `,
+        [item.userId, item.paintingId, item.propensityScore, modelVersion]
+      );
+    }
+    await client.query('COMMIT');
+    return res.json({ updated: scores.length, modelVersion });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Error saving propensity scores:', err);
+    return res.status(500).json({ error: 'Internal server error' });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/api/ml/top-leads', async (req, res) => {
+  const limit = Math.min(Math.max(Number(req.query.limit || 25), 1), 200);
+  const minScore = Math.min(Math.max(Number(req.query.minScore || 0), 0), 1);
+
+  try {
+    const { rows } = await pool.query(
+      `
+      SELECT
+        s.user_id,
+        u.email,
+        u.visitor_id,
+        s.painting_id,
+        p.title,
+        p.medium,
+        s.propensity_score,
+        s.model_version,
+        s.scored_at
+      FROM purchase_propensity_scores s
+      JOIN users u ON u.id = s.user_id
+      LEFT JOIN paintings p ON p.painting_id = s.painting_id
+      WHERE s.propensity_score >= $1
+      ORDER BY s.propensity_score DESC, s.scored_at DESC
+      LIMIT $2
+      `,
+      [minScore, limit]
+    );
+
+    return res.json({ count: rows.length, leads: rows });
+  } catch (err) {
+    console.error('Error querying top leads:', err);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 app.get('/api/users/summary', async (req, res) => {
   const { userId, email, visitorId, ip } = req.query;
 
@@ -569,6 +666,16 @@ app.get('/api/users/summary', async (req, res) => {
       [userRow.id]
     );
 
+    const { rows: scoreRows } = await pool.query(
+      `
+      SELECT painting_id, propensity_score, model_version, scored_at
+      FROM purchase_propensity_scores
+      WHERE user_id = $1
+      ORDER BY propensity_score DESC
+      `,
+      [userRow.id]
+    );
+
     const paintings = {};
     for (const row of actionRows) {
       if (!paintings[row.painting_id]) {
@@ -581,6 +688,7 @@ app.get('/api/users/summary', async (req, res) => {
       user: userRow,
       paintings,
       purchases: purchaseRows,
+      propensityScores: scoreRows,
     });
   } catch (err) {
     console.error('Error fetching user summary:', err);
